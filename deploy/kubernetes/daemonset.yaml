@@ -1,0 +1,139 @@
+kind: DaemonSet
+apiVersion: apps/v1
+metadata:
+  name: csi-driver
+  namespace: kube-system
+  labels:
+    app: csi-driver
+spec:
+  selector:
+    matchLabels:
+      app: csi-driver
+  template:
+    metadata:
+      labels:
+        app: csi-driver
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: "/metrics"
+    spec:
+      serviceAccountName: csi-driver
+      hostNetwork: true
+      containers:
+        # Основной CSI драйвер
+        - name: driver
+          image: 192.168.0.7:5000/csi-driver:latest
+          imagePullPolicy: Always
+          args:
+            - "--v=5"
+          env:
+            - name: CSI_ENDPOINT
+              value: unix:///csi/csi.sock
+            - name: NODE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          securityContext:
+            privileged: true
+            capabilities:
+              add: ["SYS_ADMIN"]
+            allowPrivilegeEscalation: true
+          volumeMounts:
+            - name: socket-dir
+              mountPath: /csi
+            - name: mountpoint-dir
+              mountPath: /var/lib/kubelet/pods
+              mountPropagation: Bidirectional
+            - name: plugins-dir
+              mountPath: /var/lib/kubelet/plugins
+              mountPropagation: Bidirectional
+            - name: device-dir
+              mountPath: /dev
+          ports:
+            - name: metrics
+              containerPort: 8080
+
+        # Node Driver Registrar
+        - name: node-driver-registrar
+          image: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.9.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - "--v=5"
+            - "--csi-address=/csi/csi.sock"
+            - "--kubelet-registration-path=/var/lib/kubelet/plugins/csi-driver/csi.sock"
+          env:
+            - name: KUBE_NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          volumeMounts:
+            - name: socket-dir
+              mountPath: /csi
+            - name: registration-dir
+              mountPath: /registration
+
+        # External Provisioner
+        - name: external-provisioner
+          image: registry.k8s.io/sig-storage/csi-provisioner:v4.0.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - "--v=5"
+            - "--csi-address=/csi/csi.sock"
+            - "--leader-election"
+            - "--leader-election-namespace=kube-system"
+            - "--default-fstype=ext4"
+            - "--timeout=30s"
+          volumeMounts:
+            - name: socket-dir
+              mountPath: /csi
+
+        # External Attacher
+        - name: external-attacher
+          image: registry.k8s.io/sig-storage/csi-attacher:v4.4.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - "--v=5"
+            - "--csi-address=/csi/csi.sock"
+            - "--leader-election"
+            - "--leader-election-namespace=kube-system"
+            - "--timeout=30s"
+          volumeMounts:
+            - name: socket-dir
+              mountPath: /csi
+
+        # External Snapshotter
+        - name: external-snapshotter
+          image: registry.k8s.io/sig-storage/csi-snapshotter:v7.0.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - "--v=5"
+            - "--csi-address=/csi/csi.sock"
+            - "--leader-election"
+            - "--leader-election-namespace=kube-system"
+            - "--timeout=30s"
+          volumeMounts:
+            - name: socket-dir
+              mountPath: /csi
+
+      volumes:
+        - name: socket-dir
+          hostPath:
+            path: /var/lib/kubelet/plugins/csi-driver
+            type: DirectoryOrCreate
+        - name: registration-dir
+          hostPath:
+            path: /var/lib/kubelet/plugins_registry
+            type: DirectoryOrCreate
+        - name: mountpoint-dir
+          hostPath:
+            path: /var/lib/kubelet/pods
+            type: DirectoryOrCreate
+        - name: plugins-dir
+          hostPath:
+            path: /var/lib/kubelet/plugins
+            type: DirectoryOrCreate
+        - name: device-dir
+          hostPath:
+            path: /dev
+            type: Directory

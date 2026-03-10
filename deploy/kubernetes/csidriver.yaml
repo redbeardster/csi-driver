@@ -1,0 +1,14 @@
+apiVersion: storage.k8s.io/v1
+kind: CSIDriver
+metadata:
+    name: csi-driver
+spec:
+    attachRequired: true
+    podInfoOnMount: true
+    volumeLifecycleModes:
+        - Persistent
+        - Ephemeral
+    fsGroupPolicy: File
+    requiresRepublish: false
+    storageCapacity: false
+    seLinuxMount: true
