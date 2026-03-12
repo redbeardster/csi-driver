@@ -6,8 +6,9 @@ metadata:
         storageclass.kubernetes.io/is-default-class: "false"
 provisioner: csi-driver
 parameters:
-    type: "hello-world"
+    type: hello-world
     fsType: ext4
 reclaimPolicy: Delete
+# 👇 ВАЖНО: разрешаем расширение томов
 allowVolumeExpansion: true
 volumeBindingMode: Immediate
