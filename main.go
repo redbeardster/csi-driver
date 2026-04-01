@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"sync"
 	"syscall"
 	"time"
@@ -69,13 +70,50 @@ var (
 			Buckets: prometheus.ExponentialBuckets(1024, 2, 10),
 		},
 	)
+
+	// Метрики для saveState
+	saveStateDuration = promauto.NewHistogram(
+		prometheus.HistogramOpts{
+			Name:    "csi_savestate_duration_seconds",
+			Help:    "Duration of saveState operations",
+			Buckets: []float64{0.001, 0.01, 0.1, 0.5, 1, 2, 5},
+		},
+	)
+
+	saveStateSize = promauto.NewGauge(
+		prometheus.GaugeOpts{
+			Name: "csi_savestate_size_bytes",
+			Help: "Size of state file in bytes",
+		},
+	)
+
+	saveStateErrors = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Name: "csi_savestate_errors_total",
+			Help: "Total number of saveState errors",
+		},
+	)
+
+	saveStateSkipped = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Name: "csi_savestate_skipped_total",
+			Help: "Number of skipped saves due to debouncing",
+		},
+	)
+
+	saveStateBackups = promauto.NewGauge(
+		prometheus.GaugeOpts{
+			Name: "csi_savestate_backups_count",
+			Help: "Number of backup files",
+		},
+	)
 )
 
 // Volume представляет том в памяти
 type Volume struct {
 	ID         string            `json:"id"`
-	Size       int64              `json:"size"`
-	CreatedAt  time.Time          `json:"created_at"`
+	Size       int64             `json:"size"`
+	CreatedAt  time.Time         `json:"created_at"`
 	Parameters map[string]string `json:"parameters"`
 }
 
@@ -94,64 +132,261 @@ type HelloWorldDriver struct {
 	csi.UnimplementedControllerServer
 	csi.UnimplementedNodeServer
 
-	nodeID    string
-	volumes   map[string]*Volume
-	snapshots map[string]*Snapshot
-	mu        sync.RWMutex
-	ready     bool
-	metrics   *prometheus.Registry
+	nodeID       string
+	volumes      map[string]*Volume
+	snapshots    map[string]*Snapshot
+	mu           sync.RWMutex
+	ready        bool
+	metrics      *prometheus.Registry
+	stateManager *StateManager
+}
+
+// StateManager управляет сохранением состояния с debouncing и метриками
+type StateManager struct {
+	driver        *HelloWorldDriver
+	saveQueue     chan struct{}
+	stopChan      chan struct{}
+	debounceTimer *time.Timer
+	lastSaveTime  time.Time
+	mu            sync.Mutex
+}
+
+// NewStateManager создает новый менеджер состояния
+func NewStateManager(driver *HelloWorldDriver) *StateManager {
+	return &StateManager{
+		driver:    driver,
+		saveQueue: make(chan struct{}, 1), // Буфер 1 - дедупликация
+		stopChan:  make(chan struct{}),
+	}
+}
+
+// Start запускает фоновый worker для сохранения состояния
+func (sm *StateManager) Start() {
+	go sm.saveWorker()
+}
+
+// Stop останавливает worker и делает финальное сохранение
+func (sm *StateManager) Stop() {
+	close(sm.stopChan)
+}
+
+// saveWorker - фоновый процесс сохранения
+func (sm *StateManager) saveWorker() {
+	ticker := time.NewTicker(30 * time.Second) // Периодическое сохранение каждые 30 сек
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-sm.saveQueue:
+			// Запрос на сохранение от операций
+			sm.debouncedSave()
+
+		case <-ticker.C:
+			// Периодическое сохранение
+			if time.Since(sm.lastSaveTime) > 30*time.Second {
+				if err := sm.driver.saveState(); err != nil {
+					log.Printf("Warning: periodic save failed: %v", err)
+				}
+			}
+
+		case <-sm.stopChan:
+			// Graceful shutdown - финальное сохранение
+			log.Printf("StateManager stopping, performing final save...")
+			if err := sm.driver.saveState(); err != nil {
+				log.Printf("ERROR: final save failed: %v", err)
+			}
+			return
+		}
+	}
+}
+
+// debouncedSave откладывает сохранение на 500ms для группировки изменений
+func (sm *StateManager) debouncedSave() {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+
+	// Если уже есть таймер - сбрасываем его
+	if sm.debounceTimer != nil {
+		sm.debounceTimer.Stop()
+	}
+
+	// Создаем новый таймер на 500ms
+	sm.debounceTimer = time.AfterFunc(500*time.Millisecond, func() {
+		if err := sm.saveStateWithBackup(); err != nil {
+			saveStateErrors.Inc()
+			log.Printf("Warning: debounced save failed: %v", err)
+		}
+		sm.lastSaveTime = time.Now()
+	})
+}
+
+// saveStateWithBackup сохраняет состояние с созданием бэкапа
+func (sm *StateManager) saveStateWithBackup() error {
+	// Создаем бэкап существующего файла
+	if _, err := os.Stat(StateFilePath); err == nil {
+		backupPath := fmt.Sprintf("%s.backup.%d", StateFilePath, time.Now().Unix())
+		if err := os.Rename(StateFilePath, backupPath); err != nil {
+			log.Printf("Warning: failed to create backup: %v", err)
+		} else {
+			log.Printf("Created backup: %s", backupPath)
+			// Ротация бэкапов
+			sm.rotateBackups(5)
+		}
+	}
+
+	return sm.driver.saveState()
+}
+
+// rotateBackups оставляет только последние N бэкапов
+func (sm *StateManager) rotateBackups(keep int) {
+	pattern := StateFilePath + ".backup.*"
+	matches, err := filepath.Glob(pattern)
+	if err != nil {
+		return
+	}
+
+	saveStateBackups.Set(float64(len(matches)))
+
+	if len(matches) > keep {
+		// Сортируем по времени модификации (старые первыми)
+		sort.Slice(matches, func(i, j int) bool {
+			fi, errI := os.Stat(matches[i])
+			fj, errJ := os.Stat(matches[j])
+			if errI != nil || errJ != nil {
+				// Если ошибка stat - сортируем по имени
+				return matches[i] < matches[j]
+			}
+			return fi.ModTime().Before(fj.ModTime())
+		})
+
+		// Удаляем самые старые бэкапы
+		for i := 0; i < len(matches)-keep; i++ {
+			if err := os.Remove(matches[i]); err != nil {
+				log.Printf("Warning: failed to remove old backup %s: %v", matches[i], err)
+			} else {
+				log.Printf("Removed old backup: %s", matches[i])
+			}
+		}
+		saveStateBackups.Set(float64(keep))
+	}
+}
+
+// RequestSave запрашивает асинхронное сохранение (неблокирующее)
+func (sm *StateManager) RequestSave() {
+	select {
+	case sm.saveQueue <- struct{}{}:
+		// Запланировали сохранение
+	default:
+		// Канал полон - уже запланировано сохранение
+		saveStateSkipped.Inc()
+	}
 }
 
 // Функция для сохранения состояния драйвера
-// Функция для сохранения состояния драйвера
-// Функция для сохранения состояния драйвера
 func (d *HelloWorldDriver) saveState() error {
-    log.Printf("DEBUG: saveState started at %v", time.Now())
+	start := time.Now()
+	defer func() {
+		saveStateDuration.Observe(time.Since(start).Seconds())
+	}()
 
-    d.mu.RLock()
-    log.Printf("DEBUG: saveState acquired read lock at %v", time.Now())
-    defer func() {
-        d.mu.RUnlock()
-        log.Printf("DEBUG: saveState released read lock at %v", time.Now())
-    }()
+	log.Printf("DEBUG: saveState started at %v", start)
 
-    log.Printf("DEBUG: saveState preparing state struct at %v", time.Now())
-    state := struct {
-        Volumes   map[string]*Volume   `json:"volumes"`
-        Snapshots map[string]*Snapshot `json:"snapshots"`
-    }{
-        Volumes:   d.volumes,
-        Snapshots: d.snapshots,
-    }
+	// Шаг 1: Быстро копируем данные под блокировкой
+	d.mu.RLock()
+	volumesCopy := make(map[string]*Volume, len(d.volumes))
+	snapshotsCopy := make(map[string]*Snapshot, len(d.snapshots))
 
-    log.Printf("DEBUG: saveState marshaling %d volumes and %d snapshots at %v",
-        len(state.Volumes), len(state.Snapshots), time.Now())
+	for k, v := range d.volumes {
+		volumesCopy[k] = &Volume{
+			ID:         v.ID,
+			Size:       v.Size,
+			CreatedAt:  v.CreatedAt,
+			Parameters: copyStringMap(v.Parameters),
+		}
+	}
 
-    data, err := json.MarshalIndent(state, "", "  ")
-    if err != nil {
-        log.Printf("DEBUG: saveState marshal failed: %v", err)
-        return err
-    }
-    log.Printf("DEBUG: saveState marshaled %d bytes at %v", len(data), time.Now())
+	for k, v := range d.snapshots {
+		snapshotsCopy[k] = &Snapshot{
+			ID:        v.ID,
+			SourceID:  v.SourceID,
+			CreatedAt: v.CreatedAt,
+			Size:      v.Size,
+			Ready:     v.Ready,
+		}
+	}
+	d.mu.RUnlock()
+	log.Printf("DEBUG: saveState copied %d volumes and %d snapshots", len(volumesCopy), len(snapshotsCopy))
 
-    // Создаем директорию для state-файла, если её нет
-    log.Printf("DEBUG: saveState ensuring directory at %v", time.Now())
-    if err := os.MkdirAll(filepath.Dir(StateFilePath), 0755); err != nil {
-        log.Printf("DEBUG: saveState mkdir failed: %v", err)
-        return err
-    }
-    log.Printf("DEBUG: saveState directory ensured at %v", time.Now())
+	// Шаг 2: Маршалинг БЕЗ блокировки (работаем с копией)
+	state := struct {
+		Volumes   map[string]*Volume   `json:"volumes"`
+		Snapshots map[string]*Snapshot `json:"snapshots"`
+	}{
+		Volumes:   volumesCopy,
+		Snapshots: snapshotsCopy,
+	}
 
-    log.Printf("DEBUG: saveState writing file %s at %v", StateFilePath, time.Now())
-    err = ioutil.WriteFile(StateFilePath, data, 0644)
-    if err != nil {
-        log.Printf("DEBUG: saveState write failed: %v", err)
-    } else {
-        log.Printf("DEBUG: saveState write successful at %v", time.Now())
-    }
+	data, err := json.MarshalIndent(state, "", "  ")
+	if err != nil {
+		log.Printf("ERROR: saveState marshal failed: %v", err)
+		saveStateErrors.Inc()
+		return fmt.Errorf("failed to marshal state: %w", err)
+	}
+	log.Printf("DEBUG: saveState marshaled %d bytes", len(data))
+	saveStateSize.Set(float64(len(data)))
 
-    log.Printf("DEBUG: saveState completed at %v, err=%v", time.Now(), err)
-    return err
+	// Шаг 3: Запись в файл с timeout
+	done := make(chan error, 1)
+	go func() {
+		// Создаем директорию для state-файла, если её нет
+		if err := os.MkdirAll(filepath.Dir(StateFilePath), 0755); err != nil {
+			done <- fmt.Errorf("failed to create directory: %w", err)
+			return
+		}
+
+		// Атомарная запись: сначала во временный файл, потом rename
+		tempFile := StateFilePath + ".tmp"
+		if err := ioutil.WriteFile(tempFile, data, 0644); err != nil {
+			done <- fmt.Errorf("failed to write temp file: %w", err)
+			return
+		}
+
+		if err := os.Rename(tempFile, StateFilePath); err != nil {
+			os.Remove(tempFile) // Cleanup
+			done <- fmt.Errorf("failed to rename file: %w", err)
+			return
+		}
+
+		done <- nil
+	}()
+
+	// Ждем завершения с timeout
+	select {
+	case err := <-done:
+		if err != nil {
+			log.Printf("ERROR: saveState write failed: %v", err)
+			saveStateErrors.Inc()
+			return err
+		}
+		log.Printf("DEBUG: saveState completed successfully in %v", time.Since(start))
+		return nil
+	case <-time.After(5 * time.Second):
+		log.Printf("ERROR: saveState timeout after 5 seconds")
+		saveStateErrors.Inc()
+		return fmt.Errorf("saveState timeout")
+	}
+}
+
+// Вспомогательная функция для копирования map[string]string
+func copyStringMap(src map[string]string) map[string]string {
+	if src == nil {
+		return nil
+	}
+	dst := make(map[string]string, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
 }
 
 // Функция для загрузки состояния драйвера
@@ -215,13 +450,19 @@ func copyVolumeData(srcPath, dstPath string) error {
 }
 
 func NewHelloWorldDriver(nodeID string) *HelloWorldDriver {
-	return &HelloWorldDriver{
+	driver := &HelloWorldDriver{
 		nodeID:    nodeID,
 		volumes:   make(map[string]*Volume),
 		snapshots: make(map[string]*Snapshot),
 		ready:     true,
 		metrics:   prometheus.NewRegistry(),
 	}
+
+	// Создаем и запускаем StateManager
+	driver.stateManager = NewStateManager(driver)
+	driver.stateManager.Start()
+
+	return driver
 }
 
 // ============= Identity Service =============
@@ -271,233 +512,228 @@ func (d *HelloWorldDriver) Probe(ctx context.Context, req *csi.ProbeRequest) (*c
 
 // ============= Controller Service =============
 func (d *HelloWorldDriver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest) (*csi.CreateVolumeResponse, error) {
-    start := time.Now()
-    log.Printf("DEBUG: CreateVolume started for %s at %v", req.Name, start)
+	start := time.Now()
+	log.Printf("DEBUG: CreateVolume started for %s at %v", req.Name, start)
 
-    defer func() {
-        operationDuration.WithLabelValues("create_volume").Observe(time.Since(start).Seconds())
-        log.Printf("DEBUG: CreateVolume total time for %s: %v", req.Name, time.Since(start))
-    }()
+	defer func() {
+		operationDuration.WithLabelValues("create_volume").Observe(time.Since(start).Seconds())
+		log.Printf("DEBUG: CreateVolume total time for %s: %v", req.Name, time.Since(start))
+	}()
 
-    log.Printf("CreateVolume called with name: %s", req.Name)
-    log.Printf("DEBUG: requiredBytes initial = %d", req.GetCapacityRange().GetRequiredBytes())
-    log.Printf("DEBUG: parameters = %v", req.GetParameters())
-    log.Printf("DEBUG: volume capabilities = %v", req.VolumeCapabilities)
-    log.Printf("DEBUG: has content source = %v", req.GetVolumeContentSource() != nil)
+	log.Printf("CreateVolume called with name: %s", req.Name)
+	log.Printf("DEBUG: requiredBytes initial = %d", req.GetCapacityRange().GetRequiredBytes())
+	log.Printf("DEBUG: parameters = %v", req.GetParameters())
+	log.Printf("DEBUG: volume capabilities = %v", req.VolumeCapabilities)
+	log.Printf("DEBUG: has content source = %v", req.GetVolumeContentSource() != nil)
 
-    // Валидация
-    if req.Name == "" {
-        volumeOperations.WithLabelValues("create_volume", "invalid_name").Inc()
-        log.Printf("DEBUG: validation failed - empty name")
-        return nil, status.Error(codes.InvalidArgument, "volume name is required")
-    }
+	// Валидация
+	if req.Name == "" {
+		volumeOperations.WithLabelValues("create_volume", "invalid_name").Inc()
+		log.Printf("DEBUG: validation failed - empty name")
+		return nil, status.Error(codes.InvalidArgument, "volume name is required")
+	}
 
-    if req.VolumeCapabilities == nil || len(req.VolumeCapabilities) == 0 {
-        volumeOperations.WithLabelValues("create_volume", "invalid_caps").Inc()
-        log.Printf("DEBUG: validation failed - no capabilities")
-        return nil, status.Error(codes.InvalidArgument, "volume capabilities are required")
-    }
+	if len(req.VolumeCapabilities) == 0 {
+		volumeOperations.WithLabelValues("create_volume", "invalid_caps").Inc()
+		log.Printf("DEBUG: validation failed - no capabilities")
+		return nil, status.Error(codes.InvalidArgument, "volume capabilities are required")
+	}
 
-    d.mu.Lock()
-    defer d.mu.Unlock()
-    log.Printf("DEBUG: acquired lock at %v", time.Now())
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	log.Printf("DEBUG: acquired lock at %v", time.Now())
 
-    // Проверяем, не существует ли уже том
-    if _, exists := d.volumes[req.Name]; exists {
-        volumeOperations.WithLabelValues("create_volume", "already_exists").Inc()
-        log.Printf("DEBUG: volume %s already exists", req.Name)
-        return nil, status.Errorf(codes.AlreadyExists, "volume %s already exists", req.Name)
-    }
+	// Проверяем, не существует ли уже том
+	if _, exists := d.volumes[req.Name]; exists {
+		volumeOperations.WithLabelValues("create_volume", "already_exists").Inc()
+		log.Printf("DEBUG: volume %s already exists", req.Name)
+		return nil, status.Errorf(codes.AlreadyExists, "volume %s already exists", req.Name)
+	}
 
-    requiredBytes := req.GetCapacityRange().GetRequiredBytes()
-    log.Printf("DEBUG: requiredBytes after check = %d", requiredBytes)
+	requiredBytes := req.GetCapacityRange().GetRequiredBytes()
+	log.Printf("DEBUG: requiredBytes after check = %d", requiredBytes)
 
-    var contentSource *csi.VolumeContentSource
-    var sourceInfo string
-    var sourceVol *Volume
+	var contentSource *csi.VolumeContentSource
+	var sourceInfo string
+	var sourceVol *Volume
 
-    // Обработка клонирования из существующего тома или снапшота
-    if req.GetVolumeContentSource() != nil {
-        source := req.GetVolumeContentSource()
-        log.Printf("DEBUG: processing content source of type %T", source.Type)
+	// Обработка клонирования из существующего тома или снапшота
+	if req.GetVolumeContentSource() != nil {
+		source := req.GetVolumeContentSource()
+		log.Printf("DEBUG: processing content source of type %T", source.Type)
 
-        switch source.Type.(type) {
-        case *csi.VolumeContentSource_Volume:
-            srcVolume := source.GetVolume()
-            sourceInfo = fmt.Sprintf("clone of volume %s", srcVolume.GetVolumeId())
-            log.Printf("PRODUCTION CLONE: Creating clone from source volume: %s", srcVolume.GetVolumeId())
-            log.Printf("DEBUG: source volume ID = %s", srcVolume.GetVolumeId())
+		switch source.Type.(type) {
+		case *csi.VolumeContentSource_Volume:
+			srcVolume := source.GetVolume()
+			sourceInfo = fmt.Sprintf("clone of volume %s", srcVolume.GetVolumeId())
+			log.Printf("PRODUCTION CLONE: Creating clone from source volume: %s", srcVolume.GetVolumeId())
+			log.Printf("DEBUG: source volume ID = %s", srcVolume.GetVolumeId())
 
-            // Проверяем существование исходного тома
-            var exists bool
-            sourceVol, exists = d.volumes[srcVolume.GetVolumeId()]
-            if !exists {
-                log.Printf("DEBUG: source volume %s not found in memory", srcVolume.GetVolumeId())
-                return nil, status.Errorf(codes.NotFound, "source volume %s not found", srcVolume.GetVolumeId())
-            }
-            log.Printf("DEBUG: source volume found, size = %d", sourceVol.Size)
+			// Проверяем существование исходного тома
+			var exists bool
+			sourceVol, exists = d.volumes[srcVolume.GetVolumeId()]
+			if !exists {
+				log.Printf("DEBUG: source volume %s not found in memory", srcVolume.GetVolumeId())
+				return nil, status.Errorf(codes.NotFound, "source volume %s not found", srcVolume.GetVolumeId())
+			}
+			log.Printf("DEBUG: source volume found, size = %d", sourceVol.Size)
 
-            // Используем размер исходного тома для клона
-            if requiredBytes == 0 {
-                requiredBytes = sourceVol.Size
-                log.Printf("DEBUG: using source volume size = %d", requiredBytes)
-            }
+			// Используем размер исходного тома для клона
+			if requiredBytes == 0 {
+				requiredBytes = sourceVol.Size
+				log.Printf("DEBUG: using source volume size = %d", requiredBytes)
+			}
 
-            contentSource = &csi.VolumeContentSource{
-                Type: &csi.VolumeContentSource_Volume{
-                    Volume: &csi.VolumeContentSource_VolumeSource{
-                        VolumeId: srcVolume.GetVolumeId(),
-                    },
-                },
-            }
+			contentSource = &csi.VolumeContentSource{
+				Type: &csi.VolumeContentSource_Volume{
+					Volume: &csi.VolumeContentSource_VolumeSource{
+						VolumeId: srcVolume.GetVolumeId(),
+					},
+				},
+			}
 
-        case *csi.VolumeContentSource_Snapshot:
-            srcSnapshot := source.GetSnapshot()
-            sourceInfo = fmt.Sprintf("from snapshot %s", srcSnapshot.GetSnapshotId())
-            log.Printf("PRODUCTION: Creating volume from snapshot: %s", srcSnapshot.GetSnapshotId())
-            log.Printf("DEBUG: source snapshot ID = %s", srcSnapshot.GetSnapshotId())
+		case *csi.VolumeContentSource_Snapshot:
+			srcSnapshot := source.GetSnapshot()
+			sourceInfo = fmt.Sprintf("from snapshot %s", srcSnapshot.GetSnapshotId())
+			log.Printf("PRODUCTION: Creating volume from snapshot: %s", srcSnapshot.GetSnapshotId())
+			log.Printf("DEBUG: source snapshot ID = %s", srcSnapshot.GetSnapshotId())
 
-            // Проверяем существование снапшота
-            snap, exists := d.snapshots[srcSnapshot.GetSnapshotId()]
-            if !exists {
-                log.Printf("DEBUG: snapshot %s not found", srcSnapshot.GetSnapshotId())
-                return nil, status.Errorf(codes.NotFound, "snapshot %s not found", srcSnapshot.GetSnapshotId())
-            }
-            log.Printf("DEBUG: snapshot found, size = %d", snap.Size)
+			// Проверяем существование снапшота
+			snap, exists := d.snapshots[srcSnapshot.GetSnapshotId()]
+			if !exists {
+				log.Printf("DEBUG: snapshot %s not found", srcSnapshot.GetSnapshotId())
+				return nil, status.Errorf(codes.NotFound, "snapshot %s not found", srcSnapshot.GetSnapshotId())
+			}
+			log.Printf("DEBUG: snapshot found, size = %d", snap.Size)
 
-            // Используем размер снапшота
-            if requiredBytes == 0 {
-                requiredBytes = snap.Size
-                log.Printf("DEBUG: using snapshot size = %d", requiredBytes)
-            }
+			// Используем размер снапшота
+			if requiredBytes == 0 {
+				requiredBytes = snap.Size
+				log.Printf("DEBUG: using snapshot size = %d", requiredBytes)
+			}
 
-            contentSource = &csi.VolumeContentSource{
-                Type: &csi.VolumeContentSource_Snapshot{
-                    Snapshot: &csi.VolumeContentSource_SnapshotSource{
-                        SnapshotId: srcSnapshot.GetSnapshotId(),
-                    },
-                },
-            }
-        }
-    }
+			contentSource = &csi.VolumeContentSource{
+				Type: &csi.VolumeContentSource_Snapshot{
+					Snapshot: &csi.VolumeContentSource_SnapshotSource{
+						SnapshotId: srcSnapshot.GetSnapshotId(),
+					},
+				},
+			}
+		}
+	}
 
-    // Если размер всё ещё не определен, используем значение по умолчанию
-    if requiredBytes == 0 {
-        requiredBytes = 1024 * 1024 * 1024 // 1GiB по умолчанию
-        log.Printf("DEBUG: using default size = %d", requiredBytes)
-    }
+	// Если размер всё ещё не определен, используем значение по умолчанию
+	if requiredBytes == 0 {
+		requiredBytes = 1024 * 1024 * 1024 // 1GiB по умолчанию
+		log.Printf("DEBUG: using default size = %d", requiredBytes)
+	}
 
-    // 👇 НОВОЕ ЛОГИРОВАНИЕ
-    log.Printf("DEBUG: about to create directory at %v", time.Now())
+	// 👇 НОВОЕ ЛОГИРОВАНИЕ
+	log.Printf("DEBUG: about to create directory at %v", time.Now())
 
-    // Создаём директорию для нового тома
-    volumePath := filepath.Join(VolumesDataDir, req.Name)
-    log.Printf("DEBUG: creating volume directory at %s", volumePath)
+	// Создаём директорию для нового тома
+	volumePath := filepath.Join(VolumesDataDir, req.Name)
+	log.Printf("DEBUG: creating volume directory at %s", volumePath)
 
-    if err := os.MkdirAll(volumePath, 0755); err != nil {
-        log.Printf("DEBUG: failed to create directory: %v", err)
-        return nil, status.Errorf(codes.Internal, "failed to create volume directory: %v", err)
-    }
-    log.Printf("DEBUG: directory created at %v", time.Now())
-    log.Printf("DEBUG: volume directory created at %v", time.Now())
+	if err := os.MkdirAll(volumePath, 0755); err != nil {
+		log.Printf("DEBUG: failed to create directory: %v", err)
+		return nil, status.Errorf(codes.Internal, "failed to create volume directory: %v", err)
+	}
+	log.Printf("DEBUG: directory created at %v", time.Now())
+	log.Printf("DEBUG: volume directory created at %v", time.Now())
 
-    // 👇 НОВОЕ ЛОГИРОВАНИЕ
-    log.Printf("DEBUG: about to create file at %v", time.Now())
+	// 👇 НОВОЕ ЛОГИРОВАНИЕ
+	log.Printf("DEBUG: about to create file at %v", time.Now())
 
-    // Если это клон, копируем данные из исходного тома
-    if sourceVol != nil {
-        srcPath := filepath.Join(VolumesDataDir, sourceVol.ID)
-        log.Printf("DEBUG: source path = %s", srcPath)
-        log.Printf("DEBUG: target path = %s", volumePath)
+	// Если это клон, копируем данные из исходного тома
+	if sourceVol != nil {
+		srcPath := filepath.Join(VolumesDataDir, sourceVol.ID)
+		log.Printf("DEBUG: source path = %s", srcPath)
+		log.Printf("DEBUG: target path = %s", volumePath)
 
-        // Проверяем, что исходный том существует на диске
-        if _, err := os.Stat(srcPath); os.IsNotExist(err) {
-            log.Printf("DEBUG: source volume data not found at %s", srcPath)
-            os.RemoveAll(volumePath)
-            return nil, status.Errorf(codes.NotFound, "source volume data not found at %s", srcPath)
-        }
-        log.Printf("DEBUG: source path exists")
+		// Проверяем, что исходный том существует на диске
+		if _, err := os.Stat(srcPath); os.IsNotExist(err) {
+			log.Printf("DEBUG: source volume data not found at %s", srcPath)
+			os.RemoveAll(volumePath)
+			return nil, status.Errorf(codes.NotFound, "source volume data not found at %s", srcPath)
+		}
+		log.Printf("DEBUG: source path exists")
 
-        // Копируем данные
-        log.Printf("DEBUG: starting copy at %v", time.Now())
-        if err := copyVolumeData(srcPath, volumePath); err != nil {
-            log.Printf("DEBUG: copy failed: %v", err)
-            os.RemoveAll(volumePath)
-            return nil, status.Errorf(codes.Internal, "failed to copy volume data: %v", err)
-        }
-        log.Printf("DEBUG: copy completed at %v, duration: %v", time.Now(), time.Since(start))
+		// Копируем данные
+		log.Printf("DEBUG: starting copy at %v", time.Now())
+		if err := copyVolumeData(srcPath, volumePath); err != nil {
+			log.Printf("DEBUG: copy failed: %v", err)
+			os.RemoveAll(volumePath)
+			return nil, status.Errorf(codes.Internal, "failed to copy volume data: %v", err)
+		}
+		log.Printf("DEBUG: copy completed at %v, duration: %v", time.Now(), time.Since(start))
 
-        // Создаем информационный файл об источнике
-        infoFile := filepath.Join(volumePath, ".source-info")
-        os.WriteFile(infoFile, []byte(sourceInfo), 0644)
-        log.Printf("DEBUG: source info file created")
+		// Создаем информационный файл об источнике
+		infoFile := filepath.Join(volumePath, ".source-info")
+		os.WriteFile(infoFile, []byte(sourceInfo), 0644)
+		log.Printf("DEBUG: source info file created")
 
-    } else {
-        // Для нового тома создаем тестовый файл
-        testFile := filepath.Join(volumePath, ".provisioned")
-        os.WriteFile(testFile, []byte(time.Now().String()), 0644)
-        log.Printf("DEBUG: provisioned file created at %v", time.Now())
-    }
+	} else {
+		// Для нового тома создаем тестовый файл
+		testFile := filepath.Join(volumePath, ".provisioned")
+		os.WriteFile(testFile, []byte(time.Now().String()), 0644)
+		log.Printf("DEBUG: provisioned file created at %v", time.Now())
+	}
 
-    // 👇 НОВОЕ ЛОГИРОВАНИЕ
-    log.Printf("DEBUG: about to add to map at %v", time.Now())
+	// 👇 НОВОЕ ЛОГИРОВАНИЕ
+	log.Printf("DEBUG: about to add to map at %v", time.Now())
 
-    // Создаём запись о томе в памяти
-    volume := &Volume{
-        ID:         req.Name,
-        Size:       requiredBytes,
-        CreatedAt:  time.Now(),
-        Parameters: req.GetParameters(),
-    }
-    if sourceInfo != "" {
-        if volume.Parameters == nil {
-            volume.Parameters = make(map[string]string)
-        }
-        volume.Parameters["source"] = sourceInfo
-    }
+	// Создаём запись о томе в памяти
+	volume := &Volume{
+		ID:         req.Name,
+		Size:       requiredBytes,
+		CreatedAt:  time.Now(),
+		Parameters: req.GetParameters(),
+	}
+	if sourceInfo != "" {
+		if volume.Parameters == nil {
+			volume.Parameters = make(map[string]string)
+		}
+		volume.Parameters["source"] = sourceInfo
+	}
 
-    d.volumes[req.Name] = volume
-    log.Printf("DEBUG: volume added to map at %v", time.Now())
+	d.volumes[req.Name] = volume
+	log.Printf("DEBUG: volume added to map at %v", time.Now())
 
-    activeVolumes.Inc()
-    volumeSize.Observe(float64(requiredBytes))
-    volumeOperations.WithLabelValues("create_volume", "success").Inc()
+	activeVolumes.Inc()
+	volumeSize.Observe(float64(requiredBytes))
+	volumeOperations.WithLabelValues("create_volume", "success").Inc()
 
-    // 👇 НОВОЕ ЛОГИРОВАНИЕ
-    log.Printf("DEBUG: about to save state at %v", time.Now())
+	// 👇 НОВОЕ ЛОГИРОВАНИЕ
+	log.Printf("DEBUG: about to save state at %v", time.Now())
 
-    // Сохраняем состояние после создания тома
-    log.Printf("DEBUG: saving state at %v", time.Now())
-    // if err := d.saveState(); err != nil {
-    //     log.Printf("Warning: failed to save state: %v", err)
-    // } else {
-    //     log.Printf("DEBUG: state saved at %v", time.Now())
-    // }
+	// Сохраняем состояние после создания тома (async - не блокируем ответ)
+	d.stateManager.RequestSave()
 
-    log.Printf("PRODUCTION: Volume %s created successfully with size %d at %s", req.Name, requiredBytes, volumePath)
-    log.Printf("DEBUG: CreateVolume completed at %v, total time: %v", time.Now(), time.Since(start))
+	log.Printf("PRODUCTION: Volume %s created successfully with size %d at %s", req.Name, requiredBytes, volumePath)
+	log.Printf("DEBUG: CreateVolume completed at %v, total time: %v", time.Now(), time.Since(start))
 
-    // 👇 УСИЛЕННОЕ ЛОГИРОВАНИЕ ПЕРЕД ВОЗВРАТОМ
-    log.Printf("DEBUG: preparing to return response for volume %s at %v", req.Name, time.Now())
-    log.Printf("DEBUG: response VolumeId = %s, CapacityBytes = %d, ContentSource = %v",
-        req.Name, requiredBytes, contentSource != nil)
+	// 👇 УСИЛЕННОЕ ЛОГИРОВАНИЕ ПЕРЕД ВОЗВРАТОМ
+	log.Printf("DEBUG: preparing to return response for volume %s at %v", req.Name, time.Now())
+	log.Printf("DEBUG: response VolumeId = %s, CapacityBytes = %d, ContentSource = %v",
+		req.Name, requiredBytes, contentSource != nil)
 
-    if req.Name == "" {
-        log.Printf("ERROR: VolumeId is empty!")
-        return nil, status.Error(codes.Internal, "volume ID cannot be empty")
-    }
+	if req.Name == "" {
+		log.Printf("ERROR: VolumeId is empty!")
+		return nil, status.Error(codes.Internal, "volume ID cannot be empty")
+	}
 
-    response := &csi.CreateVolumeResponse{
-        Volume: &csi.Volume{
-            VolumeId:      req.Name,
-            CapacityBytes: requiredBytes,
-            VolumeContext: req.GetParameters(),
-            ContentSource: contentSource,
-        },
-    }
+	response := &csi.CreateVolumeResponse{
+		Volume: &csi.Volume{
+			VolumeId:      req.Name,
+			CapacityBytes: requiredBytes,
+			VolumeContext: req.GetParameters(),
+			ContentSource: contentSource,
+		},
+	}
 
-    log.Printf("DEBUG: response prepared successfully, returning at %v", time.Now())
-    return response, nil
+	log.Printf("DEBUG: response prepared successfully, returning at %v", time.Now())
+	return response, nil
 }
 
 func (d *HelloWorldDriver) DeleteVolume(ctx context.Context, req *csi.DeleteVolumeRequest) (*csi.DeleteVolumeResponse, error) {
@@ -526,10 +762,8 @@ func (d *HelloWorldDriver) DeleteVolume(ctx context.Context, req *csi.DeleteVolu
 			log.Printf("Warning: failed to remove volume data at %s: %v", volumePath, err)
 		}
 
-		// Сохраняем состояние после удаления тома
-		// if err := d.saveState(); err != nil {
-		// 	log.Printf("Warning: failed to save state: %v", err)
-		// }
+		// Сохраняем состояние после удаления тома (async)
+		d.stateManager.RequestSave()
 
 		volumeOperations.WithLabelValues("delete_volume", "success").Inc()
 		log.Printf("Volume %s deleted successfully", req.VolumeId)
@@ -774,81 +1008,81 @@ func (d *HelloWorldDriver) NodeUnstageVolume(ctx context.Context, req *csi.NodeU
 }
 
 func (d *HelloWorldDriver) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolumeRequest) (*csi.NodePublishVolumeResponse, error) {
-    start := time.Now()
-    defer func() {
-        operationDuration.WithLabelValues("node_publish").Observe(time.Since(start).Seconds())
-    }()
+	start := time.Now()
+	defer func() {
+		operationDuration.WithLabelValues("node_publish").Observe(time.Since(start).Seconds())
+	}()
 
-    log.Printf("NodePublishVolume called for volume: %s at path: %s", req.VolumeId, req.TargetPath)
+	log.Printf("NodePublishVolume called for volume: %s at path: %s", req.VolumeId, req.TargetPath)
 
-    // Валидация
-    if req.VolumeId == "" {
-        return nil, status.Error(codes.InvalidArgument, "volume ID is required")
-    }
-    if req.TargetPath == "" {
-        return nil, status.Error(codes.InvalidArgument, "target path is required")
-    }
+	// Валидация
+	if req.VolumeId == "" {
+		return nil, status.Error(codes.InvalidArgument, "volume ID is required")
+	}
+	if req.TargetPath == "" {
+		return nil, status.Error(codes.InvalidArgument, "target path is required")
+	}
 
-    // Проверяем существование тома в памяти
-    d.mu.RLock()
-    vol, exists := d.volumes[req.VolumeId]
-    d.mu.RUnlock()
+	// Проверяем существование тома в памяти
+	d.mu.RLock()
+	vol, exists := d.volumes[req.VolumeId]
+	d.mu.RUnlock()
 
-    if !exists {
-        return nil, status.Errorf(codes.NotFound, "volume %s not found", req.VolumeId)
-    }
+	if !exists {
+		return nil, status.Errorf(codes.NotFound, "volume %s not found", req.VolumeId)
+	}
 
-    // Путь к данным тома на узле
-    volumeDataPath := filepath.Join(VolumesDataDir, req.VolumeId)
+	// Путь к данным тома на узле
+	volumeDataPath := filepath.Join(VolumesDataDir, req.VolumeId)
 
-    // Проверяем, что исходная директория существует
-    if _, err := os.Stat(volumeDataPath); os.IsNotExist(err) {
-        return nil, status.Errorf(codes.NotFound, "volume data not found at %s", volumeDataPath)
-    }
+	// Проверяем, что исходная директория существует
+	if _, err := os.Stat(volumeDataPath); os.IsNotExist(err) {
+		return nil, status.Errorf(codes.NotFound, "volume data not found at %s", volumeDataPath)
+	}
 
-    // Если целевая директория уже существует, удаляем её (остатки от предыдущих запусков)
-    if _, err := os.Stat(req.TargetPath); err == nil {
-        log.Printf("Target path %s already exists, removing it", req.TargetPath)
-        if err := os.RemoveAll(req.TargetPath); err != nil {
-            log.Printf("Warning: failed to remove existing directory: %v", err)
-        }
-    }
+	// Если целевая директория уже существует, удаляем её (остатки от предыдущих запусков)
+	if _, err := os.Stat(req.TargetPath); err == nil {
+		log.Printf("Target path %s already exists, removing it", req.TargetPath)
+		if err := os.RemoveAll(req.TargetPath); err != nil {
+			log.Printf("Warning: failed to remove existing directory: %v", err)
+		}
+	}
 
-    // Создаем целевую директорию для монтирования
-    if err := os.MkdirAll(req.TargetPath, 0755); err != nil {
-        return nil, status.Errorf(codes.Internal, "failed to create target directory: %v", err)
-    }
+	// Создаем целевую директорию для монтирования
+	if err := os.MkdirAll(req.TargetPath, 0755); err != nil {
+		return nil, status.Errorf(codes.Internal, "failed to create target directory: %v", err)
+	}
 
-    // Выполняем bind mount
-    err := unix.Mount(volumeDataPath, req.TargetPath, "", unix.MS_BIND|unix.MS_REC, "")
-    if err != nil {
-        // При ошибке монтирования удаляем созданную директорию
-        os.RemoveAll(req.TargetPath)
-        return nil, status.Errorf(codes.Internal, "failed to bind mount volume: %v", err)
-    }
+	// Выполняем bind mount
+	err := unix.Mount(volumeDataPath, req.TargetPath, "", unix.MS_BIND|unix.MS_REC, "")
+	if err != nil {
+		// При ошибке монтирования удаляем созданную директорию
+		os.RemoveAll(req.TargetPath)
+		return nil, status.Errorf(codes.Internal, "failed to bind mount volume: %v", err)
+	}
 
-    // Если требуется readonly монтирование
-    if req.GetReadonly() {
-        err := unix.Mount("", req.TargetPath, "", unix.MS_REMOUNT|unix.MS_RDONLY|unix.MS_BIND, "")
-        if err != nil {
-            // Пытаемся отмонтировать и удалить при ошибке
-            unix.Unmount(req.TargetPath, 0)
-            os.RemoveAll(req.TargetPath)
-            return nil, status.Errorf(codes.Internal, "failed to remount readonly: %v", err)
-        }
-    }
+	// Если требуется readonly монтирование
+	if req.GetReadonly() {
+		err := unix.Mount("", req.TargetPath, "", unix.MS_REMOUNT|unix.MS_RDONLY|unix.MS_BIND, "")
+		if err != nil {
+			// Пытаемся отмонтировать и удалить при ошибке
+			unix.Unmount(req.TargetPath, 0)
+			os.RemoveAll(req.TargetPath)
+			return nil, status.Errorf(codes.Internal, "failed to remount readonly: %v", err)
+		}
+	}
 
-    // Проверяем, что монтирование успешно
-    var stat unix.Statfs_t
-    if err := unix.Statfs(req.TargetPath, &stat); err != nil {
-        unix.Unmount(req.TargetPath, 0)
-        os.RemoveAll(req.TargetPath)
-        return nil, status.Errorf(codes.Internal, "failed to verify mount: %v", err)
-    }
+	// Проверяем, что монтирование успешно
+	var stat unix.Statfs_t
+	if err := unix.Statfs(req.TargetPath, &stat); err != nil {
+		unix.Unmount(req.TargetPath, 0)
+		os.RemoveAll(req.TargetPath)
+		return nil, status.Errorf(codes.Internal, "failed to verify mount: %v", err)
+	}
 
-    // Создаем информационный файл
-    helloPath := filepath.Join(req.TargetPath, "hello.txt")
-    content := fmt.Sprintf(`Hello from PRODUCTION CSI driver!
+	// Создаем информационный файл
+	helloPath := filepath.Join(req.TargetPath, "hello.txt")
+	content := fmt.Sprintf(`Hello from PRODUCTION CSI driver!
 
 Volume Information:
   ID: %s
@@ -864,54 +1098,54 @@ Driver Information:
 
 %s
 `,
-        req.VolumeId,
-        d.nodeID,
-        time.Now().Format("2006-01-02 15:04:05"),
-        req.TargetPath,
-        volumeDataPath,
-        func() string {
-            if req.GetReadonly() {
-                return ",readonly"
-            }
-            return ""
-        }(),
-        PluginName,
-        PluginVersion,
-        func() string {
-            if vol.Parameters != nil && vol.Parameters["source"] != "" {
-                return fmt.Sprintf("This volume was created as %s", vol.Parameters["source"])
-            }
-            return "This is a new volume."
-        }())
+		req.VolumeId,
+		d.nodeID,
+		time.Now().Format("2006-01-02 15:04:05"),
+		req.TargetPath,
+		volumeDataPath,
+		func() string {
+			if req.GetReadonly() {
+				return ",readonly"
+			}
+			return ""
+		}(),
+		PluginName,
+		PluginVersion,
+		func() string {
+			if vol.Parameters != nil && vol.Parameters["source"] != "" {
+				return fmt.Sprintf("This volume was created as %s", vol.Parameters["source"])
+			}
+			return "This is a new volume."
+		}())
 
-    if err := os.WriteFile(helloPath, []byte(content), 0644); err != nil {
-        log.Printf("Warning: failed to write hello file (non-critical): %v", err)
-        // Не удаляем том из-за ошибки записи файла - это не критично
-    }
+	if err := os.WriteFile(helloPath, []byte(content), 0644); err != nil {
+		log.Printf("Warning: failed to write hello file (non-critical): %v", err)
+		// Не удаляем том из-за ошибки записи файла - это не критично
+	}
 
-    volumeOperations.WithLabelValues("node_publish", "success").Inc()
-    log.Printf("Volume %s successfully mounted at %s (bind mount from %s)", req.VolumeId, req.TargetPath, volumeDataPath)
+	volumeOperations.WithLabelValues("node_publish", "success").Inc()
+	log.Printf("Volume %s successfully mounted at %s (bind mount from %s)", req.VolumeId, req.TargetPath, volumeDataPath)
 
-    return &csi.NodePublishVolumeResponse{}, nil
+	return &csi.NodePublishVolumeResponse{}, nil
 }
 
 func (d *HelloWorldDriver) NodeUnpublishVolume(ctx context.Context, req *csi.NodeUnpublishVolumeRequest) (*csi.NodeUnpublishVolumeResponse, error) {
-    log.Printf("NodeUnpublishVolume called for volume: %s at path: %s", req.VolumeId, req.TargetPath)
+	log.Printf("NodeUnpublishVolume called for volume: %s at path: %s", req.VolumeId, req.TargetPath)
 
-    // Сначала пробуем размонтировать
-    if err := unix.Unmount(req.TargetPath, 0); err != nil && err != unix.EINVAL {
-        log.Printf("Warning: failed to unmount %s: %v", req.TargetPath, err)
-    }
+	// Сначала пробуем размонтировать
+	if err := unix.Unmount(req.TargetPath, 0); err != nil && err != unix.EINVAL {
+		log.Printf("Warning: failed to unmount %s: %v", req.TargetPath, err)
+	}
 
-    // Рекурсивно удаляем всё содержимое директории
-    if err := os.RemoveAll(req.TargetPath); err != nil && !os.IsNotExist(err) {
-        log.Printf("Warning: failed to remove directory %s: %v", req.TargetPath, err)
-    } else {
-        log.Printf("Successfully removed directory %s", req.TargetPath)
-    }
+	// Рекурсивно удаляем всё содержимое директории
+	if err := os.RemoveAll(req.TargetPath); err != nil && !os.IsNotExist(err) {
+		log.Printf("Warning: failed to remove directory %s: %v", req.TargetPath, err)
+	} else {
+		log.Printf("Successfully removed directory %s", req.TargetPath)
+	}
 
-    volumeOperations.WithLabelValues("node_unpublish", "success").Inc()
-    return &csi.NodeUnpublishVolumeResponse{}, nil
+	volumeOperations.WithLabelValues("node_unpublish", "success").Inc()
+	return &csi.NodeUnpublishVolumeResponse{}, nil
 }
 
 func (d *HelloWorldDriver) NodeGetInfo(ctx context.Context, req *csi.NodeGetInfoRequest) (*csi.NodeGetInfoResponse, error) {
@@ -1043,10 +1277,8 @@ func (d *HelloWorldDriver) ControllerExpandVolume(ctx context.Context, req *csi.
 	oldSize := vol.Size
 	vol.Size = newSize
 
-	// Сохраняем состояние после расширения тома
-	// if err := d.saveState(); err != nil {
-	// 	log.Printf("Warning: failed to save state: %v", err)
-	// }
+	// Сохраняем состояние после расширения тома (async)
+	d.stateManager.RequestSave()
 
 	log.Printf("Volume %s expanded from %d to %d bytes", req.VolumeId, oldSize, newSize)
 	volumeOperations.WithLabelValues("expand_volume", "success").Inc()
@@ -1061,10 +1293,8 @@ func (d *HelloWorldDriver) ControllerExpandVolume(ctx context.Context, req *csi.
 func (d *HelloWorldDriver) Shutdown(ctx context.Context) error {
 	log.Printf("Shutting down CSI driver...")
 
-	// Сохраняем состояние перед остановкой
-	if err := d.saveState(); err != nil {
-		log.Printf("Error saving state during shutdown: %v", err)
-	}
+	// Останавливаем StateManager (он сделает финальное сохранение)
+	d.stateManager.Stop()
 
 	d.mu.Lock()
 	d.ready = false
