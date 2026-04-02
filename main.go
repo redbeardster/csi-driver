@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -146,32 +147,55 @@ type StateManager struct {
 	driver        *HelloWorldDriver
 	saveQueue     chan struct{}
 	stopChan      chan struct{}
+	stopOnce      sync.Once // Гарантия однократной остановки
 	debounceTimer *time.Timer
-	lastSaveTime  time.Time
+	lastSaveTime  int64 // atomic - UnixNano для безопасного доступа
 	mu            sync.Mutex
+	wg            sync.WaitGroup // Для ожидания завершения worker
+	running       int32          // atomic - флаг работы драйвера
 }
 
 // NewStateManager создает новый менеджер состояния
 func NewStateManager(driver *HelloWorldDriver) *StateManager {
 	return &StateManager{
-		driver:    driver,
-		saveQueue: make(chan struct{}, 1), // Буфер 1 - дедупликация
-		stopChan:  make(chan struct{}),
+		driver:       driver,
+		saveQueue:    make(chan struct{}, 1), // Буфер 1 - дедупликация
+		stopChan:     make(chan struct{}),
+		lastSaveTime: time.Now().UnixNano(),
+		running:      1, // Драйвер работает
 	}
 }
 
 // Start запускает фоновый worker для сохранения состояния
 func (sm *StateManager) Start() {
+	sm.wg.Add(1)
 	go sm.saveWorker()
 }
 
-// Stop останавливает worker и делает финальное сохранение
+// Stop останавливает worker и ждет его завершения
 func (sm *StateManager) Stop() {
-	close(sm.stopChan)
+	sm.stopOnce.Do(func() {
+		// Останавливаем таймер перед завершением
+		sm.mu.Lock()
+		if sm.debounceTimer != nil {
+			sm.debounceTimer.Stop()
+			sm.debounceTimer = nil
+		}
+		sm.mu.Unlock()
+
+		// Устанавливаем флаг остановки
+		atomic.StoreInt32(&sm.running, 0)
+
+		close(sm.stopChan)
+		sm.wg.Wait() // Ждем завершения saveWorker
+		log.Printf("StateManager stopped successfully")
+	})
 }
 
 // saveWorker - фоновый процесс сохранения
 func (sm *StateManager) saveWorker() {
+	defer sm.wg.Done() // Сигнализируем о завершении
+
 	ticker := time.NewTicker(30 * time.Second) // Периодическое сохранение каждые 30 сек
 	defer ticker.Stop()
 
@@ -179,14 +203,21 @@ func (sm *StateManager) saveWorker() {
 		select {
 		case <-sm.saveQueue:
 			// Запрос на сохранение от операций
+			if atomic.LoadInt32(&sm.running) == 0 {
+				return
+			}
 			sm.debouncedSave()
 
 		case <-ticker.C:
 			// Периодическое сохранение
-			if time.Since(sm.lastSaveTime) > 30*time.Second {
+			if atomic.LoadInt32(&sm.running) == 0 {
+				return
+			}
+			if time.Since(sm.getLastSaveTime()) > 30*time.Second {
 				if err := sm.driver.saveState(); err != nil {
 					log.Printf("Warning: periodic save failed: %v", err)
 				}
+				sm.updateLastSaveTime()
 			}
 
 		case <-sm.stopChan:
@@ -205,6 +236,13 @@ func (sm *StateManager) debouncedSave() {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 
+	// Проверяем, не сохраняли ли мы слишком недавно (защита от избыточных сохранений)
+	if time.Since(sm.getLastSaveTime()) < 100*time.Millisecond {
+		saveStateSkipped.Inc()
+		log.Printf("Debounced save skipped: too frequent")
+		return
+	}
+
 	// Если уже есть таймер - сбрасываем его
 	if sm.debounceTimer != nil {
 		sm.debounceTimer.Stop()
@@ -212,11 +250,17 @@ func (sm *StateManager) debouncedSave() {
 
 	// Создаем новый таймер на 500ms
 	sm.debounceTimer = time.AfterFunc(500*time.Millisecond, func() {
+		// Проверяем, что драйвер всё еще работает
+		if atomic.LoadInt32(&sm.running) == 0 {
+			log.Printf("Debounced save skipped: driver not running")
+			return
+		}
+
 		if err := sm.saveStateWithBackup(); err != nil {
 			saveStateErrors.Inc()
 			log.Printf("Warning: debounced save failed: %v", err)
 		}
-		sm.lastSaveTime = time.Now()
+		sm.updateLastSaveTime()
 	})
 }
 
@@ -273,6 +317,12 @@ func (sm *StateManager) rotateBackups(keep int) {
 
 // RequestSave запрашивает асинхронное сохранение (неблокирующее)
 func (sm *StateManager) RequestSave() {
+	// Проверяем, что драйвер работает
+	if atomic.LoadInt32(&sm.running) == 0 {
+		log.Printf("RequestSave skipped: driver not running")
+		return
+	}
+
 	select {
 	case sm.saveQueue <- struct{}{}:
 		// Запланировали сохранение
@@ -280,6 +330,16 @@ func (sm *StateManager) RequestSave() {
 		// Канал полон - уже запланировано сохранение
 		saveStateSkipped.Inc()
 	}
+}
+
+// updateLastSaveTime обновляет время последнего сохранения (thread-safe)
+func (sm *StateManager) updateLastSaveTime() {
+	atomic.StoreInt64(&sm.lastSaveTime, time.Now().UnixNano())
+}
+
+// getLastSaveTime возвращает время последнего сохранения (thread-safe)
+func (sm *StateManager) getLastSaveTime() time.Time {
+	return time.Unix(0, atomic.LoadInt64(&sm.lastSaveTime))
 }
 
 // Функция для сохранения состояния драйвера
@@ -828,10 +888,8 @@ func (d *HelloWorldDriver) CreateSnapshot(ctx context.Context, req *csi.CreateSn
 
 	d.snapshots[req.Name] = snapshot
 
-	// Сохраняем состояние после создания снапшота
-	if err := d.saveState(); err != nil {
-		log.Printf("Warning: failed to save state: %v", err)
-	}
+	// Сохраняем состояние после создания снапшота (async)
+	d.stateManager.RequestSave()
 
 	volumeOperations.WithLabelValues("create_snapshot", "success").Inc()
 	log.Printf("Snapshot %s created successfully for volume %s", req.Name, req.SourceVolumeId)
@@ -860,10 +918,8 @@ func (d *HelloWorldDriver) DeleteSnapshot(ctx context.Context, req *csi.DeleteSn
 	if _, exists := d.snapshots[req.SnapshotId]; exists {
 		delete(d.snapshots, req.SnapshotId)
 
-		// Сохраняем состояние после удаления снапшота
-		if err := d.saveState(); err != nil {
-			log.Printf("Warning: failed to save state: %v", err)
-		}
+		// Сохраняем состояние после удаления снапшота (async)
+		d.stateManager.RequestSave()
 
 		volumeOperations.WithLabelValues("delete_snapshot", "success").Inc()
 		log.Printf("Snapshot %s deleted successfully", req.SnapshotId)
@@ -1293,13 +1349,13 @@ func (d *HelloWorldDriver) ControllerExpandVolume(ctx context.Context, req *csi.
 func (d *HelloWorldDriver) Shutdown(ctx context.Context) error {
 	log.Printf("Shutting down CSI driver...")
 
-	// Останавливаем StateManager (он сделает финальное сохранение)
-	d.stateManager.Stop()
+	// Останавливаем StateManager и ждем завершения
+	d.stateManager.Stop() // Теперь блокируется до завершения saveWorker
 
 	d.mu.Lock()
 	d.ready = false
 	d.mu.Unlock()
-	time.Sleep(2 * time.Second)
+
 	log.Printf("CSI driver shutdown complete")
 	return nil
 }
